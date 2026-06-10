@@ -60,9 +60,12 @@ static void enter_bootloader_work_handler(struct k_work *work) {
     /* Small delay to let USB communications complete */
     k_sleep(K_MSEC(CONFIG_ZMK_CDC_ACM_BOOTLOADER_TRIGGER_DELAY_MS));
 
-    /* Reboot into bootloader mode */
-    bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
-    sys_reboot(SYS_REBOOT_WARM);
+    /*
+     * Match ZMK's &bootloader behavior on nRF52/Adafruit-compatible UF2
+     * bootloaders. With CONFIG_NRF_STORE_REBOOT_TYPE_GPREGRET, sys_reboot()
+     * stores this value in GPREGRET before resetting.
+     */
+    sys_reboot(RST_UF2);
 }
 
 static void poll_cdc_state_work_handler(struct k_work *work) {
@@ -121,7 +124,7 @@ static int cdc_acm_bootloader_on_usb_conn_state_changed(const zmk_event_t *eh) {
         return 0;
     }
 
-    if (ev->conn_state == ZMK_USB_CONN_HID) {
+    if (ev->conn_state != ZMK_USB_CONN_NONE) {
         LOG_DBG("USB connected event");
         bootloader_trigger_data->usb_connected = true;
         /* Start polling when USB is connected */
