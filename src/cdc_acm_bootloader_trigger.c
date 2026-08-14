@@ -27,8 +27,6 @@ LOG_MODULE_REGISTER(zmk_cdc_acm_bootloader_trigger, CONFIG_ZMK_LOG_LEVEL);
 #error "CDC ACM Bootloader Trigger requires at least one zephyr,cdc-acm-uart device"
 #endif
 
-#define RST_UF2 0x57
-
 #define ZMK_CDC_ACM_BOOTLOADER_TRIGGER_INST(n) DT_INST(n, zmk_cdc_acm_bootloader_trigger)
 
 #if IS_ENABLED(CONFIG_ZMK_SETTINGS)
@@ -65,7 +63,9 @@ static void enter_bootloader_work_handler(struct k_work *work) {
      * bootloaders. With CONFIG_NRF_STORE_REBOOT_TYPE_GPREGRET, sys_reboot()
      * stores this value in GPREGRET before resetting.
      */
-    sys_reboot(RST_UF2);
+    if (bootmode_set(BOOT_MODE_TYPE_BOOTLOADER) == 0) {
+        sys_reboot(SYS_REBOOT_WARM);
+    }
 }
 
 static void poll_cdc_state_work_handler(struct k_work *work) {
@@ -77,11 +77,6 @@ static void poll_cdc_state_work_handler(struct k_work *work) {
     
     uint32_t dtr = 0, baud_rate = 0;
     int ret;
-
-    /* Only poll if USB is connected */
-    if (!data->usb_connected) {
-        return;
-    }
 
     /* Get current DTR state */
     ret = uart_line_ctrl_get(dev, UART_LINE_CTRL_DTR, &dtr);
@@ -100,20 +95,19 @@ static void poll_cdc_state_work_handler(struct k_work *work) {
             }
         }
         
-        /* If DTR changed to false (port just closed) and baud rate was 1200, trigger bootloader */
-        if (!dtr && data->baud_rate == 1200) {
+        /* Trigger once on the open-to-closed edge after selecting 1200 baud. */
+        if (!dtr && data->port_open && data->baud_rate == 1200) {
             LOG_INF("CDC ACM port closed after 1200 baud set, triggering bootloader");
+            data->baud_rate = 0;
+            data->port_open = false;
             k_work_submit(&enter_bootloader_work);
+        } else {
+            data->port_open = dtr;
         }
-        
-        /* Update port open state */
-        data->port_open = dtr;
     }
     
-    /* Schedule next poll only if USB is connected */
-    if (data->usb_connected) {
-        k_work_schedule(dwork, K_MSEC(CONFIG_ZMK_CDC_ACM_BOOTLOADER_TRIGGER_POLL_MS));
-    }
+    /* Keep polling even before ZMK publishes its USB connection event. */
+    k_work_schedule(dwork, K_MSEC(CONFIG_ZMK_CDC_ACM_BOOTLOADER_TRIGGER_POLL_MS));
 }
 
 /* Handle USB connection state change events */
@@ -136,8 +130,6 @@ static int cdc_acm_bootloader_on_usb_conn_state_changed(const zmk_event_t *eh) {
         /* Reset state when USB is disconnected */
         bootloader_trigger_data->port_open = false;
         bootloader_trigger_data->baud_rate = 0;
-        /* Cancel polling when USB is disconnected */
-        k_work_cancel_delayable(&bootloader_trigger_data->poll_work);
     }
 
     return 0;
@@ -186,8 +178,10 @@ static int cdc_acm_bootloader_trigger_init(const struct device *dev) {
     /* Store reference to this instance for polling */
     bootloader_trigger_data = data;
 
-    /* Polling will be started when USB connect event is received */
-    LOG_INF("CDC ACM bootloader trigger initialized with ZMK USB event listener");
+    /* Start immediately; some devices enumerate CDC before ZMK emits its USB event. */
+    k_work_schedule(&data->poll_work,
+                    K_MSEC(CONFIG_ZMK_CDC_ACM_BOOTLOADER_TRIGGER_POLL_MS));
+    LOG_INF("CDC ACM bootloader trigger initialized with line-control polling");
     return 0;
 }
 
